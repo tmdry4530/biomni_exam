@@ -33,7 +33,7 @@ class BiomniConfig:
     timeout_seconds: int = 600
 
     # LLM settings (API keys still from environment)
-    llm: str = "claude-sonnet-4-20250514"
+    llm: str = "gemini-2.5-flash-lite"
     temperature: float = 0.7
 
     # Tool settings

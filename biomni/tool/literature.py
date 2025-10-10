@@ -9,6 +9,14 @@ import requests
 from bs4 import BeautifulSoup
 from googlesearch import search
 
+from biomni.llm import get_llm
+from biomni.config import default_config
+
+# DuckDuckGo 검색 fallback (환경에 따라 googlesearch가 빈 결과를 반환하는 경우 대비)
+try:
+    from duckduckgo_search import DDGS  # type: ignore
+except Exception:
+    DDGS = None
 
 def fetch_supplementary_info_from_doi(doi: str, output_dir: str = "supplementary_info"):
     """Fetches supplementary information for a paper given its DOI and returns a research log.
@@ -153,7 +161,9 @@ def query_pubmed(query: str, max_papers: int = 10, max_retries: int = 3) -> str:
     from pymed import PubMed
 
     try:
-        pubmed = PubMed(tool="MyTool", email="your-email@example.com")  # Update with a valid email address
+        # PubMed는 유효한 email이 필요함: 환경변수 PUBMED_EMAIL로 지정 가능
+        pubmed_email = os.getenv("PUBMED_EMAIL", "your-email@example.com")
+        pubmed = PubMed(tool="MyTool", email=pubmed_email)
 
         # Initial attempt
         papers = list(pubmed.query(query, max_results=max_papers))
@@ -179,120 +189,51 @@ def query_pubmed(query: str, max_papers: int = 10, max_retries: int = 3) -> str:
 
 
 def search_google(query: str, num_results: int = 3, language: str = "en") -> list[dict]:
-    """Search using Google search.
-
-    Args:
-        query (str): The search query (e.g., "protocol text or seach question")
-        num_results (int): Number of results to return (default: 10)
-        language (str): Language code for search results (default: 'en')
-        pause (float): Pause between searches to avoid rate limiting (default: 2.0 seconds)
-
-    Returns:
-        List[dict]: List of dictionaries containing search results with title and URL
-
-    """
+    """웹 검색 결과를 리스트(dict)로 반환합니다. DuckDuckGo 우선, Google 스크래핑 보조."""
+    results: list[dict] = []
     try:
-        results_string = ""
-        search_query = f"{query}"
-
-        print(f"Searching for {search_query} with {num_results} results and {language} language")
-
-        for res in search(search_query, num_results=num_results, lang=language, advanced=True):
-            print(f"Found result: {res.title}")
-            title = res.title
-            url = res.url
-            description = res.description
-
-            results_string += f"Title: {title}\nURL: {url}\nDescription: {description}\n\n"
-
+        # 1) DuckDuckGo 우선 시도 (더 안정적으로 결과를 주는 경우가 많음)
+        if DDGS is not None:
+            with DDGS() as ddgs:
+                for r in ddgs.text(query, region="us-en", safesearch="moderate", max_results=num_results):
+                    link = r.get("href") or r.get("url") or r.get("link")
+                    results.append({
+                        "title": r.get("title", ""),
+                        "link": link or "",
+                        "snippet": r.get("body", "")
+                    })
+        # 2) 결과가 부족하면 googlesearch로 보완
+        if len(results) < num_results:
+            need = num_results - len(results)
+            search_query = f"{query}"
+            print(f"Searching for {search_query} with {need} results and {language} language (google fallback)")
+            count = 0
+            for res in search(search_query, num_results=num_results, lang=language, advanced=True):
+                results.append({
+                    "title": res.title,
+                    "link": res.url,
+                    "snippet": res.description or ""
+                })
+                count += 1
+                if count >= need:
+                    break
     except Exception as e:
         print(f"Error performing search: {str(e)}")
-    return results_string
+    return results
 
 
 def advanced_web_search_claude(
     query: str,
     max_searches: int = 1,
     max_retries: int = 3,
-) -> tuple[str, list[dict[str, str]], list]:
+) -> str:
     """
-    Initiate an advanced web search by launching a specialized agent to collect relevant information and citations through multiple rounds of web searches for a given query.
-    Craft the query carefully for the search agent to find the most relevant information.
-
-    Parameters
-    ----------
-    query : str
-        The search phrase you want Claude to look up.
-    max_searches : int, optional
-        Upper-bound on searches Claude may issue inside this request.
-    max_retries : int, optional
-        Maximum number of retry attempts with exponential backoff.
-
-    Returns
-    -------
-    full_text : str
-        A formatted string containing the full text response from Claude and the citations.
+    Gemini 전용 경로로 대체된 wrapper.
+    기존 Claude 전용 API 대신 `advanced_web_search_gemini`를 호출합니다.
+    파라미터 호환을 위해 시그니처는 유지하되, 내부적으로 Gemini를 사용합니다.
     """
-    import random
-
-    import anthropic
-
-    try:
-        from biomni.config import default_config
-
-        model = default_config.llm
-        api_key = default_config.api_key
-        if not api_key:
-            api_key = os.getenv("ANTHROPIC_API_KEY")
-    except ImportError:
-        model = "claude-4-sonnet-latest"
-        api_key = os.getenv("ANTHROPIC_API_KEY")
-
-    if "claude" not in model:
-        raise ValueError("Model must be a Claude model.")
-
-    if not api_key:
-        raise ValueError("Set your api_key explicitly.")
-
-    client = anthropic.Anthropic(api_key=api_key)
-    tool_def = {
-        "type": "web_search_20250305",
-        "name": "web_search",
-        "max_uses": max_searches,
-    }
-
-    delay = random.randint(1, 10)
-
-    for attempt in range(1, max_retries + 1):
-        try:
-            response = client.messages.create(
-                model=model,
-                max_tokens=4096,
-                messages=[{"role": "user", "content": query}],
-                tools=[tool_def],
-            )
-
-            paragraphs, citations = [], []
-            response.content = response.content
-            formatted_response = ""
-            for blk in response.content:
-                if blk.type == "text":
-                    paragraphs.append(blk.text)
-                    formatted_response += blk.text
-
-                    if blk.citations:
-                        for cite in blk.citations:
-                            citations.append({"url": cite.url, "title": cite.title, "cited_text": cite.cited_text})
-                            formatted_response += f"(Citation: {cite.title} - {cite.url})"
-            return formatted_response
-
-        except Exception as e:
-            if attempt < max_retries:
-                time.sleep(delay)
-                delay *= 2
-                continue
-            print(f"Error performing web search after {max_retries} attempts: {str(e)}")
-            return f"Error performing web search after {max_retries} attempts: {str(e)}"
+    # max_searches는 Gemini 경로에서 num_results로 사용
+    return advanced_web_search_gemini(query=query, max_sources=max_searches)
 
 
 def extract_url_content(url: str) -> str:
@@ -316,8 +257,10 @@ def extract_url_content(url: str) -> str:
     # If it's HTML, use BeautifulSoup to parse
     soup = BeautifulSoup(response.text, "html.parser")
 
-    # Try to find main content first, fallback to body
+    # Try to find main content first, fallback to body, 마지막으로 전체 텍스트
     content = soup.find("main") or soup.find("article") or soup.body
+    if content is None:
+        return soup.get_text(" ", strip=True)
 
     # Remove unwanted elements
     for element in content(["script", "style", "nav", "header", "footer", "aside", "iframe"]):
@@ -334,6 +277,72 @@ def extract_url_content(url: str) -> str:
 
     return "\n\n".join(cleaned_text)
 
+# 새 함수(파일 하단에 추가)
+def query_pubmed_structured(query: str, max_papers: int = 10, max_retries: int = 3) -> list[dict]:
+    text = query_pubmed(query=query, max_papers=max_papers, max_retries=max_retries)
+    if not text or text.startswith("Error") or text.startswith("No papers"):
+        return []
+    items = []
+    for chunk in text.split("\n\n"):
+        title = None
+        abstract = None
+        journal = None
+        for line in chunk.splitlines():
+            if line.startswith("Title: "):
+                title = line.removeprefix("Title: ").strip()
+            elif line.startswith("Abstract: "):
+                abstract = line.removeprefix("Abstract: ").strip()
+            elif line.startswith("Journal: "):
+                journal = line.removeprefix("Journal: ").strip()
+        if title:
+            items.append({"title": title, "abstract": abstract or "", "journal": journal or ""})
+    return items
+
+def advanced_web_search_gemini(query: str, max_sources: int = 5, per_source_chars: int = 2500) -> str:
+    """
+    Gemini를 사용해 웹 검색 결과를 요약하고 출처를 함께 제시합니다.
+    - 검색: 내장 googlesearch 사용
+    - 컨텐츠 수집: extract_url_content 재사용
+    - 요약: get_llm()으로 Gemini 호출
+    """
+    # 1) 검색
+    hits = search_google(query, num_results=max_sources, language="en")
+    if not hits:
+        return "No results found."
+
+    # 2) 본문 수집
+    sources = []
+    for h in hits:
+        try:
+            text = extract_url_content(h["link"])
+            if isinstance(text, str) and text:
+                sources.append({
+                    "title": h["title"],
+                    "url": h["link"],
+                    "content": (text[:per_source_chars] + "…") if len(text) > per_source_chars else text
+                })
+        except Exception:
+            pass
+    if not sources:
+        return "Failed to extract content from search results."
+
+    # 3) 프롬프트 구성
+    context_chunks = []
+    for i, s in enumerate(sources, 1):
+        context_chunks.append(f"[{i}] {s['title']} ({s['url']})\n{s['content']}\n")
+    context = "\n\n".join(context_chunks)
+    prompt = (
+        "You are a scientific assistant. Using the sources below, answer concisely in Korean.\n"
+        "Include numbered citations like [1], [2] where appropriate, and provide a short bullet summary.\n\n"
+        f"Question:\n{query}\n\n"
+        f"Sources:\n{context}\n\n"
+        "Answer:"
+    )
+
+    # 4) Gemini 호출
+    llm = get_llm(model=default_config.llm, source="Gemini", temperature=0.2)
+    result = llm.invoke(prompt)
+    return result.content if hasattr(result, "content") else str(result)
 
 def extract_pdf_content(url: str) -> str:
     """Extract the text content of a PDF file given its URL.
@@ -396,3 +405,4 @@ def extract_pdf_content(url: str) -> str:
         return f"Error downloading PDF: {str(e)}"
     except Exception as e:
         return f"Error extracting text from PDF: {str(e)}"
+
